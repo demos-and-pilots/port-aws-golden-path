@@ -1,0 +1,212 @@
+# Run Claude Code against a target repository, open a PR with its changes,
+# and record the run in Port as a `claudeCodeExecution` entity.
+# Dispatched by the Port workflow `run_claude_code` (integration: github-port-demos).
+# Adapted from Port's "Connect your coding agents to Port" guide.
+#
+# Required repository secrets (Settings > Secrets and variables > Actions):
+#   ANTHROPIC_API_KEY   Anthropic API key used by Claude Code
+#   PORT_GITHUB_TOKEN   Fine-grained PAT on the target org: Contents, Issues, Metadata, Pull requests (read/write)
+#   PORT_CLIENT_ID      Port API client ID
+#   PORT_CLIENT_SECRET  Port API client secret
+
+name: Run Claude Code
+
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: Prompt for Claude Code
+        required: true
+        type: string
+      repo_name:
+        description: Target repository name (Port githubRepository identifier)
+        required: true
+        type: string
+      repo_org:
+        description: GitHub organization of the target repository
+        required: true
+        type: string
+      port_run_id:
+        description: Port workflow run identifier
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  run-claude:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      EXEC_ID: claude-exec-${{ github.run_id }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      PROMPT: ${{ inputs.command }}
+      REPO_NAME: ${{ inputs.repo_name }}
+      REPO_ORG: ${{ inputs.repo_org }}
+    steps:
+      - name: Record execution as running in Port
+        uses: port-labs/port-github-action@v1
+        with:
+          clientId: ${{ secrets.PORT_CLIENT_ID }}
+          clientSecret: ${{ secrets.PORT_CLIENT_SECRET }}
+          baseUrl: https://api.getport.io
+          operation: UPSERT
+          identifier: ${{ env.EXEC_ID }}
+          title: ${{ env.EXEC_ID }}
+          blueprint: claudeCodeExecution
+          properties: |-
+            {
+              "prompt": ${{ toJSON(inputs.command) }},
+              "status": "running",
+              "githubRunUrl": "${{ env.RUN_URL }}"
+            }
+          relations: |-
+            {
+              "ai_coding_agent": "Claude",
+              "repository": "${{ inputs.repo_name }}"
+            }
+
+      - name: Check out target repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.repo_org }}/${{ inputs.repo_name }}
+          token: ${{ secrets.PORT_GITHUB_TOKEN }}
+          fetch-depth: 0
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "claude/${EXEC_ID}"
+
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Run Claude Code
+        id: claude
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set +e
+          claude -p "$PROMPT" \
+            --output-format json \
+            --allowedTools "Bash,Edit,Write,Read,Glob,Grep" \
+            --append-system-prompt "You are a senior backend engineer working in this repository. Make the requested changes to files in the working tree only. Do not run git commit, git push or create branches or pull requests; the pipeline does that after you finish." \
+            > claude-result.json
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+          set -e
+          mv claude-result.json "$RUNNER_TEMP/claude-result.json"
+
+      - name: Parse Claude Code result
+        id: parse
+        run: |
+          RESULT="$RUNNER_TEMP/claude-result.json"
+          if jq -e . "$RESULT" > /dev/null 2>&1; then
+            IS_ERROR=$(jq -r '.is_error // false' "$RESULT")
+            echo "duration=$(jq -r '.duration_ms // 0' "$RESULT")" >> "$GITHUB_OUTPUT"
+            echo "input_tokens=$(jq -r '.usage.input_tokens // 0' "$RESULT")" >> "$GITHUB_OUTPUT"
+            echo "output_tokens=$(jq -r '.usage.output_tokens // 0' "$RESULT")" >> "$GITHUB_OUTPUT"
+            echo "cost=$(jq -r '.total_cost_usd // 0' "$RESULT")" >> "$GITHUB_OUTPUT"
+            jq -r '.result // ""' "$RESULT" > "$RUNNER_TEMP/claude-response.md"
+          else
+            IS_ERROR=true
+            echo "duration=0" >> "$GITHUB_OUTPUT"
+            echo "input_tokens=0" >> "$GITHUB_OUTPUT"
+            echo "output_tokens=0" >> "$GITHUB_OUTPUT"
+            echo "cost=0" >> "$GITHUB_OUTPUT"
+            echo "Claude Code did not return a JSON result." > "$RUNNER_TEMP/claude-response.md"
+          fi
+          if [ "${{ steps.claude.outputs.exit_code }}" != "0" ] || [ "$IS_ERROR" = "true" ]; then
+            echo "status=failed" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=success" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open pull request with changes
+        id: pr
+        if: steps.parse.outputs.status == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.PORT_GITHUB_TOKEN }}
+        run: |
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Claude Code made no file changes."
+            echo "url=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git commit -m "Claude Code: ${PROMPT:0:60}"
+          git push origin "claude/${EXEC_ID}"
+          BASE=$(gh repo view "$REPO_ORG/$REPO_NAME" --json defaultBranchRef -q .defaultBranchRef.name)
+          {
+            echo "Changes proposed by Claude Code, triggered from Port."
+            echo
+            echo "**Prompt**"
+            echo
+            echo "$PROMPT"
+            echo
+            echo "**Claude's summary**"
+            echo
+            cat "$RUNNER_TEMP/claude-response.md"
+            echo
+            echo "GitHub run: $RUN_URL"
+          } > "$RUNNER_TEMP/pr-body.md"
+          PR_URL=$(gh pr create --repo "$REPO_ORG/$REPO_NAME" --base "$BASE" --head "claude/${EXEC_ID}" \
+            --title "Claude Code: ${PROMPT:0:60}" --body-file "$RUNNER_TEMP/pr-body.md")
+          echo "url=$PR_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Build Port payload
+        if: always()
+        id: payload
+        env:
+          STATUS: ${{ steps.parse.outputs.status || 'failed' }}
+          DURATION: ${{ steps.parse.outputs.duration || 0 }}
+          IN_TOK: ${{ steps.parse.outputs.input_tokens || 0 }}
+          OUT_TOK: ${{ steps.parse.outputs.output_tokens || 0 }}
+          COST: ${{ steps.parse.outputs.cost || 0 }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+        run: |
+          RESPONSE_FILE="$RUNNER_TEMP/claude-response.md"
+          [ -f "$RESPONSE_FILE" ] || echo "Run failed before Claude Code returned a result." > "$RESPONSE_FILE"
+          jq -n \
+            --arg prompt "$PROMPT" \
+            --arg status "$STATUS" \
+            --argjson duration "$DURATION" \
+            --argjson in_tok "$IN_TOK" \
+            --argjson out_tok "$OUT_TOK" \
+            --argjson cost "$COST" \
+            --rawfile response "$RESPONSE_FILE" \
+            --arg run_url "$RUN_URL" \
+            --arg pr_url "$PR_URL" \
+            '{prompt: $prompt, status: $status, executionTime: $duration, inputTokens: $in_tok,
+              outputTokens: $out_tok, totalCost: $cost, claudeResponse: $response, githubRunUrl: $run_url}
+             + (if $pr_url != "" then {prUrl: $pr_url} else {} end)' > "$RUNNER_TEMP/port-props.json"
+          {
+            echo "props<<PORT_EOF"
+            cat "$RUNNER_TEMP/port-props.json"
+            echo "PORT_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Record final result in Port
+        if: always()
+        uses: port-labs/port-github-action@v1
+        with:
+          clientId: ${{ secrets.PORT_CLIENT_ID }}
+          clientSecret: ${{ secrets.PORT_CLIENT_SECRET }}
+          baseUrl: https://api.getport.io
+          operation: UPSERT
+          identifier: ${{ env.EXEC_ID }}
+          title: ${{ env.EXEC_ID }}
+          blueprint: claudeCodeExecution
+          properties: ${{ steps.payload.outputs.props }}
+          relations: |-
+            {
+              "ai_coding_agent": "Claude",
+              "repository": "${{ inputs.repo_name }}"
+            }
+
+      - name: Fail the job if Claude Code failed
+        if: steps.parse.outputs.status != 'success'
+        run: |
+          echo "Claude Code run failed; see the step logs and the Port entity ${EXEC_ID}."
+          exit 1
